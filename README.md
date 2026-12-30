@@ -1,4 +1,4 @@
-# Javascript-Client-Intelligence-Agent-API-Utility-Class-ES-Module
+# Javascript-Client-Intelligence-Agent-API-Gateway-Consumer-Class-ES-Module
 
 # `IAgent` — JavaScript Client for Artificial Intelligence Agents
 
