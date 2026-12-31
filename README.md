@@ -2,7 +2,7 @@
 
 # `IAgent` — JavaScript Client for Artificial Intelligence Agents
 
-`IAgent` is an ES6+ JavaScript client class designed to manage the session lifecycle of an Artificial Intelligence agent through a local proxy server. Its primary purpose is to abstract HTTP requests to the backend, manage session state, and conceal the internal IP address and port of the AI service on the client side.
+`IAgent` is an ES6+ JavaScript client class designed to manage the full session lifecycle of an Artificial Intelligence agent through a local proxy server. Its primary purpose is to abstract HTTP requests to the backend, manage app-scoped session state, handle graceful tab/page unload transitions, and conceal the internal IP address and port of the AI service on the client side.
 
 ---
 
@@ -11,22 +11,27 @@
 - [Architecture & Security](#-architecture--security)
 - [Installation & Import](#-installation--import)
 - [API Reference](#-api-reference)
-  - [Constructor](#constructor)
-  - [`initAgent()`](#initagentkey-mode)
+  - [Constructor](#constructorappname)
+  - [`initAgent()`](#initagentkey-mode--contextless)
   - [`createCustomModel()`](#createcustommodelid-modelname-from-system-parameters)
   - [`fixModelSystem()`](#fixmodelsystemid-system-parameters)
-  - [`sendMessage()`](#sendmessageid-text-typetext-promptwrappertext-modeltext)
-  - [`#errorHandler()` (Private)](#errorhandler-private)
+  - [`sendMessage()`](#sendmessageid-text-typetext--chat-promptwrappertext---modeltext--)
+  - [`closureNotify()`](#closurenotifysessionids-event--manual_reset-immediate--true)
+  - [`exportHistory()`](#exporthistorysessionid)
+  - [`#postRequest()` (Private)](#postrequestendpoint-payload-private)
+  - [`#errorHandler()` (Private)](#errorhandlererror-private)
 - [Complete Workflow Example](#-complete-workflow-example)
 - [Expected Proxy Server Contracts](#-expected-proxy-server-contracts)
+- [Sequence Diagram](#-sequence-diagram)
 
 ---
 
 ## ✨ Key Features
 * **Proxy-Based Security:** All requests are routed through a relative endpoint (`/{appName}/api/iagent`), preventing internal infrastructure details (IPs/ports) from being exposed in the browser.
-* **Automatic Session Management:** Automatically stores the server-generated `sessionId` inside `sessionStorage`.
-* **Context Binding (`bind`):** All public methods are bound to the class instance within the constructor, allowing them to be safely passed as callbacks without losing `this` context.
-* **Centralized Error Handling:** Catches network failures or non-OK HTTP responses (`!response.ok`), clears session storage, removes navigation locks (`beforeunload`), and redirects to a controlled error screen.
+* **App-Scoped Session Management:** Stores the server-generated `sessionId` inside `sessionStorage` and clears only the current application's mapped key (`window.APP_CONFIG?.SESSION_ROUTES?.[appName]`) upon fatal errors, leaving sibling apps unaffected.
+* **Unload-Safe Request Handling:** Listens to `beforeunload` and `pagehide` (`#isUnloading`) to silently ignore aborted `fetch` requests during page reloads or tab closures instead of falsely triggering `/force-error`.
+* **Context Binding (`bind`):** All public methods are bound to the class instance within the constructor, allowing them to be safely passed as callbacks or event handlers without losing `this` context.
+* **Session Closure & History Export:** Built-in support for manual/delayed session termination (`closureNotify` with `204 No Content` handling) and conversation log retrieval (`exportHistory`).
 
 ---
 
@@ -35,7 +40,7 @@ The client dynamically builds its base URL using `window.location.origin`:
 ```text
 {window.location.origin}/{appName}/api/iagent/{endpoint}
 ```
-This ensures seamless compatibility across environments (development, staging, production) without hardcoding URLs on the frontend.
+This ensures seamless compatibility across environments (development, staging, production) without hardcoding URLs on the frontend, while keeping the upstream private AI agent host/port completely hidden behind the Node.js proxy.
 
 ---
 
@@ -52,13 +57,14 @@ import IAgent from './path/to/IAgent.js';
 ## 📖 API Reference
 
 ### `constructor(appName)`
-Initializes a new client instance and binds all public methods.
+Initializes a new client instance, registers page unload listeners, and binds all public methods.
 
 * **Parameters:**
-  * `appName` (`string`): Base application name used to construct the proxy route.
-* **Initialized Properties:**
+  * `appName` (`string`): Base application name used to construct the proxy route and resolve app-specific storage keys.
+* **Initialized Properties & Listeners:**
   * `this.appName`: Stores the application name.
   * `this.URL_PROXY`: String formatted as `${window.location.origin}/${appName}/api/iagent`.
+  * `#isUnloading` *(Private)*: Boolean flag set to `true` when `beforeunload` or `pagehide` fires.
 
 ---
 
@@ -68,7 +74,7 @@ Starts a new AI agent session and stores the returned session identifier in `ses
 * **Endpoint:** `POST {URL_PROXY}/init-agent`
 * **Parameters:**
   * `key` (`string`): Storage key under which the `sessionId` will be saved in `sessionStorage`.
-  * `mode` (`string`, optional): Operating mode for the agent. Defaults to `'ContextLess'`.
+  * `mode` (`string`, optional): Operating mode for the agent (e.g., `'ContextLess'`, `'NormalDB'`). Defaults to `'ContextLess'`.
 * **Request Body (JSON):**
   ```json
   {
@@ -76,7 +82,7 @@ Starts a new AI agent session and stores the returned session identifier in `ses
     "appName": "appName"
   }
   ```
-* **Returns:** `Promise<string>` — The `sessionId` generated by the server.
+* **Returns:** `Promise<string | undefined>` — The `sessionId` generated by the server.
 
 ---
 
@@ -88,8 +94,8 @@ Requests the server to create or register a custom model bound to the active ses
   * `id` (`string`): Session identifier (`sessionId`).
   * `modelName` (`string`): Name assigned to the new custom model.
   * `from` (`string`): Base model used as the foundation.
-  * `system` (`string`): System instructions (*System Prompt*) defining model behavior.
-  * `parameters` (`Object`): Additional configuration or hyperparameters (e.g., temperature, *top_p*).
+  * `system` (`string`, optional): System instructions (*System Prompt*) defining model behavior.
+  * `parameters` (`Object`, optional): Additional configuration or hyperparameters (e.g., `temperature`, `top_p`).
 * **Request Body (JSON):**
   ```json
   {
@@ -100,7 +106,7 @@ Requests the server to create or register a custom model bound to the active ses
     "parameters": {}
   }
   ```
-* **Returns:** `Promise<Object>` — JSON confirmation response from the server.
+* **Returns:** `Promise<Object | undefined>` — JSON confirmation response from the server.
 
 ---
 
@@ -111,7 +117,7 @@ Updates or overrides the system instructions and parameters of an existing model
 * **Parameters:**
   * `id` (`string`): Session identifier (`sessionId`).
   * `system` (`string`): Updated system instructions (*System Prompt*).
-  * `parameters` (`Object`): Updated configuration parameters.
+  * `parameters` (`Object`, optional): Updated configuration parameters.
 * **Request Body (JSON):**
   ```json
   {
@@ -120,11 +126,11 @@ Updates or overrides the system instructions and parameters of an existing model
     "parameters": {}
   }
   ```
-* **Returns:** `Promise<Object>` — JSON response from the server.
+* **Returns:** `Promise<Object | undefined>` — JSON response from the server.
 
 ---
 
-### `sendMessage(id, text, typeText = 'chat', promptWrapperText, modelText)`
+### `sendMessage(id, text, typeText = 'chat', promptWrapperText = '', modelText = '')`
 Sends a user message or prompt to the agent and returns the generated response.
 
 * **Endpoint:** `POST {URL_PROXY}/send-message`
@@ -132,29 +138,76 @@ Sends a user message or prompt to the agent and returns the generated response.
   * `id` (`string`): Session identifier (`sessionId`).
   * `text` (`string`): User message or query.
   * `typeText` (`string`, optional): Interaction type. Defaults to `'chat'`.
-  * `promptWrapperText` (`string`, optional): Additional context wrapper or template for the prompt.
-  * `modelText` (`string`, optional): Specific model identifier to process the message.
+  * `promptWrapperText` (`string`, optional): Additional context wrapper or template for the prompt. Defaults to `''`.
+  * `modelText` (`string`, optional): Specific model identifier to process the message. Defaults to `''`.
 * **Request Body (JSON):**
   ```json
   {
     "sessionId": "...",
     "message": "...",
     "type": "chat",
-    "promptWrapper": "...",
-    "model": "..."
+    "promptWrapper": "",
+    "model": ""
   }
   ```
-* **Returns:** `Promise<string>` — The content of the `answer` field returned by the server.
+* **Returns:** `Promise<string | undefined>` — The content of the `answer` field returned by the server.
 
 ---
 
-### `#errorHandler(message)` *(Private)*
-Internal handler automatically triggered within the `catch` blocks of all asynchronous methods.
+### `closureNotify(sessionIds, event = 'manual_reset', immediate = true)`
+Notifies the backend proxy to close one or more active sessions—either immediately (e.g., manual chat reset) or after the backend's 10-second grace period (`immediate = false`).
+
+* **Endpoint:** `POST {URL_PROXY}/closure-notify`
+* **Parameters:**
+  * `sessionIds` (`string | string[]`): Single `sessionId` or array of `sessionId` strings to terminate. Automatically normalized into an array (`activeSessionIds`).
+  * `event` (`string`, optional): Reason or trigger label for the closure. Defaults to `'manual_reset'`.
+  * `immediate` (`boolean`, optional): When `true`, destroys the session immediately; when `false`, triggers the server's delayed grace period. Defaults to `true`.
+* **Request Body (JSON):**
+  ```json
+  {
+    "event": "manual_reset",
+    "activeSessionIds": ["abc-123"],
+    "immediate": true
+  }
+  ```
+* **Returns:** `Promise<true | undefined>` — Resolves to `true` when the server responds with `204 No Content`.
+
+---
+
+### `exportHistory(sessionId)`
+Retrieves the formatted conversation history for an active session so the client can download or display it.
+
+* **Endpoint:** `POST {URL_PROXY}/export-history`
+* **Parameters:**
+  * `sessionId` (`string`): Active session identifier.
+* **Request Body (JSON):**
+  ```json
+  {
+    "sessionId": "abc-123"
+  }
+  ```
+* **Returns:** `Promise<Object | undefined>` — JSON object containing the formatted conversation history.
+
+---
+
+### `#postRequest(endpoint, payload)` *(Private)*
+Centralized HTTP POST helper used by all public methods.
+
+* **Behavior:**
+  1. Sends a JSON `POST` request to `${this.URL_PROXY}/${endpoint}`.
+  2. If `!response.ok`, attempts to parse `{ error, details }` from JSON (falling back to `HTTP Error {status} : {statusText}` for non-JSON responses like HTML 502/504 gateways) and throws an `Error`.
+  3. Safely handles `204 No Content` responses by returning `true` without calling `response.json()`.
+
+---
+
+### `#errorHandler(error)` *(Private)*
+Internal handler automatically triggered within the `catch` blocks of all public asynchronous methods.
 
 * **Actions performed:**
-  1. Completely clears `sessionStorage` (`sessionStorage.clear()`).
-  2. Removes any active `beforeunload` event listeners (`window.handleBeforeUnload` and `window.onbeforeunload = null`) to prevent browser leave-page prompts during redirection.
-  3. Redirects the user to `/force-error?msg={message}` with the URL-encoded error message.
+  1. **Ignores benign unload aborts:** Exits immediately without redirecting if `this.#isUnloading` is `true`, `error.name === 'AbortError'`, or `error.message` includes `'Failed to fetch'`.
+  2. **Selective session cleanup:** Looks up `window.APP_CONFIG?.SESSION_ROUTES?.[this.appName]` and removes *only* that app's key from `sessionStorage`, preserving other apps' sessions.
+  3. **Navigation lock cleanup:** Calls `window.markInternalNavigation()` (if defined) and removes active `beforeunload` listeners (`window.handleBeforeUnload` and `window.onbeforeunload = null`) to avoid browser leave-page dialogs.
+  4. **Controlled redirection:** Redirects the browser to `/force-error?msg={encodeURIComponent(message)}`.
 
 ---
 
@@ -184,11 +237,24 @@ async function runChatFlow() {
     sessionId,
     'How do I reset my password?',
     'chat',
-    null,
+    '',
     'support-assistant'
   );
-
   console.log('Agent response:', reply);
+
+  // 5. (Optional) Update system prompt mid-conversation
+  await agent.fixModelSystem(
+    sessionId,
+    'You are a senior support engineer. Provide step-by-step instructions.',
+    { temperature: 0.2 }
+  );
+
+  // 6. Export conversation history
+  const history = await agent.exportHistory(sessionId);
+  console.log('Exported history:', history);
+
+  // 7. Manually close the session when finished
+  await agent.closureNotify(sessionId, 'user_finished', true);
 }
 
 runChatFlow();
@@ -198,14 +264,19 @@ runChatFlow();
 
 ## 🔌 Expected Proxy Server Contracts
 
-For `IAgent` to operate properly, the backend proxy must return the following JSON structures:
+For `IAgent` to operate properly, the backend proxy (`/{appName}/api/iagent`) must return the following responses:
 
-| Status | Endpoint | Expected JSON Structure |
+| Status | Endpoint | Expected Response |
 | :--- | :--- | :--- |
-| **Success (`200 OK`)** | `/init-agent` | `{ "sessionId": "abc-123" }` |
-| **Success (`200 OK`)** | `/send-message` | `{ "answer": "AI generated response text" }` |
-| **Error (`4xx / 5xx`)** | *All endpoints* | `{ "error": "Error title", "details": "Detailed error description" }` |
+| **Success (`200 OK`)** | `/init-agent` | `{ "success": true, "sessionId": "abc-123", "status": 200 }` |
+| **Success (`200 OK`)** | `/create-custom-model` | `{ "success": true, "message": "Model created successfully", "status": 200 }` |
+| **Success (`200 OK`)** | `/fix-model-system` | `{ "success": true, "message": "Model fixed successfully", "status": 200 }` |
+| **Success (`200 OK`)** | `/send-message` | `{ "success": true, "answer": "AI generated response text", "status": 200 }` |
+| **Success (`204 No Content`)** | `/closure-notify` | *Empty body (`204 No Content`)* |
+| **Success (`200 OK`)** | `/export-history` | `{ ...formattedHistoryPayload }` |
+| **Error (`4xx / 5xx`)** | *All endpoints* | `{ "success": false, "error": "Error title", "details": "Detailed error description" }` |
 
+---
 
 ## 🔄 Sequence Diagram
 
@@ -261,29 +332,45 @@ sequenceDiagram
         Client-->>App: Returns data.answer
     end
 
-    %% 4. Error Handling
+    %% 4. History & Closure
+    rect rgb(255, 250, 235)
+        Note over App, AI: 4. History Export & Session Closure
+        opt Export History
+            App->>Client: exportHistory(sessionId)
+            Client->>Proxy: POST /export-history { sessionId }
+            Proxy-->>Client: 200 OK (History JSON)
+            Client-->>App: Returns history
+        end
+        App->>Client: closureNotify(sessionIds, event, immediate)
+        Client->>Proxy: POST /closure-notify { event, activeSessionIds, immediate }
+        Proxy-->>Client: 204 No Content
+        Client-->>App: Returns true
+    end
+
+    %% 5. Error Handling
     rect rgb(255, 240, 240)
-        Note over App, AI: 4. Error Flow (!response.ok or network failure)
+        Note over App, AI: 5. Error Flow (!response.ok or network failure)
         Proxy--xClient: Error 4xx / 5xx { error, details }
-        Client->>Client: #errorHandler(error.message)
-        Client->>Storage: clear()
-        Client->>App: Removes beforeunload listener
-        Client->>App: Redirects to /force-error?msg=...
+        Client->>Client: #errorHandler(error)
+        alt Not unloading / Not AbortError
+            Client->>Storage: removeItem(APP_CONFIG.SESSION_ROUTES[appName])
+            Client->>App: Removes beforeunload listener
+            Client->>App: Redirects to /force-error?msg=...
+        else Page unloading (beforeunload / pagehide)
+            Client-->>App: Silently ignores aborted fetch
+        end
     end
 ```
 
 
 
-
-===========================================================================================
-
+=====================================================================================
 
 
 
----
 # `IAgent` — Cliente JavaScript para Agentes de Inteligencia Artificial
 
-`IAgent` es una clase cliente en JavaScript (ES6+) diseñada para gestionar el ciclo de vida de una sesión con un agente de inteligencia artificial a través de un servidor proxy local. Su objetivo principal es abstraer las peticiones HTTP hacia el backend, gestionar el estado de la sesión y ocultar la dirección IP y el puerto real del servicio de IA en el lado del cliente.
+`IAgent` es una clase cliente en JavaScript (ES6+) diseñada para gestionar el ciclo de vida completo de una sesión con un agente de inteligencia artificial a través de un servidor proxy local. Su objetivo principal es abstraer las peticiones HTTP hacia el backend, gestionar el estado de la sesión por aplicación, manejar de forma segura el cierre o recarga de pestañas y ocultar la dirección IP y el puerto real del servicio de IA en el lado del cliente.
 
 ---
 
@@ -292,22 +379,27 @@ sequenceDiagram
 - [Arquitectura y Seguridad](#-arquitectura-y-seguridad)
 - [Instalación e Importación](#-instalación-e-importación)
 - [Referencia de la API](#-referencia-de-la-api)
-  - [Constructor](#constructor)
-  - [`initAgent()`](#initagentkey-mode)
+  - [Constructor](#constructorappname)
+  - [`initAgent()`](#initagentkey-mode--contextless)
   - [`createCustomModel()`](#createcustommodelid-modelname-from-system-parameters)
   - [`fixModelSystem()`](#fixmodelsystemid-system-parameters)
-  - [`sendMessage()`](#sendmessageid-text-typetext-promptwrappertext-modeltext)
-  - [`#errorHandler()` (Privado)](#errorhandler-privado)
+  - [`sendMessage()`](#sendmessageid-text-typetext--chat-promptwrappertext---modeltext--)
+  - [`closureNotify()`](#closurenotifysessionids-event--manual_reset-immediate--true)
+  - [`exportHistory()`](#exporthistorysessionid)
+  - [`#postRequest()` (Privado)](#postrequestendpoint-payload-privado)
+  - [`#errorHandler()` (Privado)](#errorhandlererror-privado)
 - [Flujo de Trabajo Completo (Ejemplo)](#-flujo-de-trabajo-completo-ejemplo)
 - [Contratos Esperados del Servidor Proxy](#-contratos-esperados-del-servidor-proxy)
+- [Diagrama de Secuencia](#-diagrama-de-secuencia)
 
 ---
 
 ## ✨ Características Principales
 * **Seguridad mediante Proxy:** Todas las llamadas se dirigen a un *endpoint* relativo (`/{appName}/api/iagent`), evitando exponer infraestructura interna (IPs/puertos) en el navegador.
-* **Gestión Automática de Sesión:** Almacena automáticamente el `sessionId` devuelto por el servidor dentro de `sessionStorage`.
+* **Gestión de Sesión por Aplicación:** Almacena el `sessionId` en `sessionStorage` y, ante un error crítico, elimina únicamente la clave asociada a la aplicación actual (`window.APP_CONFIG?.SESSION_ROUTES?.[appName]`) sin afectar a otras aplicaciones abiertas.
+* **Protección ante Recarga/Cierre (`beforeunload` / `pagehide`):** Registra la bandera privada `#isUnloading` para ignorar peticiones abortadas por el navegador al recargar o salir de la página, evitando redirecciones falsas a `/force-error`.
 * **Enlace de Contexto (`bind`):** Todos los métodos públicos están vinculados a la instancia en el constructor, permitiendo pasarlos como *callbacks* sin perder el contexto de `this`.
-* **Manejo Centralizado de Errores:** Intercepta fallos de red o respuestas HTTP no exitosas (`!response.ok`), limpia el almacenamiento de sesión, desactiva bloqueos de navegación (`beforeunload`) y redirige a una vista de error controlada.
+* **Cierre de Sesiones y Exportación de Historial:** Soporte integrado para cerrar sesiones (`closureNotify` con manejo de `204 No Content`) y descargar el historial de conversación (`exportHistory`).
 
 ---
 
@@ -316,7 +408,7 @@ El cliente construye dinámicamente la ruta base utilizando `window.location.ori
 ```text
 {window.location.origin}/{appName}/api/iagent/{endpoint}
 ```
-Esto garantiza compatibilidad entre entornos (desarrollo, *staging*, producción) sin necesidad de configurar variables de entorno estáticas en el frontend.
+Esto garantiza compatibilidad entre entornos (desarrollo, *staging*, producción) sin necesidad de configurar variables estáticas en el frontend, manteniendo el servidor privado de IA oculto tras el proxy de Node.js.
 
 ---
 
@@ -333,13 +425,14 @@ import IAgent from './ruta/hacia/IAgent.js';
 ## 📖 Referencia de la API
 
 ### `constructor(appName)`
-Inicializa una nueva instancia del cliente y vincula los métodos públicos.
+Inicializa una nueva instancia del cliente, registra los *listeners* de descarga de página y vincula los métodos públicos.
 
 * **Parámetros:**
-  * `appName` (`string`): Nombre base de la aplicación utilizado para construir la ruta del proxy.
-* **Propiedades inicializadas:**
+  * `appName` (`string`): Nombre base de la aplicación utilizado para construir la ruta del proxy y resolver su clave de sesión.
+* **Propiedades y *Listeners* inicializados:**
   * `this.appName`: Almacena el nombre de la aplicación.
   * `this.URL_PROXY`: Cadena con formato `${window.location.origin}/${appName}/api/iagent`.
+  * `#isUnloading` *(Privado)*: Bandera booleana que pasa a `true` cuando se disparan los eventos `beforeunload` o `pagehide`.
 
 ---
 
@@ -349,7 +442,7 @@ Inicia una nueva sesión con el agente de IA y guarda el identificador de sesió
 * **Endpoint:** `POST {URL_PROXY}/init-agent`
 * **Parámetros:**
   * `key` (`string`): Clave bajo la cual se guardará el `sessionId` en `sessionStorage`.
-  * `mode` (`string`, opcional): Modo de operación del agente. Por defecto es `'ContextLess'`.
+  * `mode` (`string`, opcional): Modo de operación del agente (ej. `'ContextLess'`, `'NormalDB'`). Por defecto es `'ContextLess'`.
 * **Cuerpo de la petición (JSON):**
   ```json
   {
@@ -357,7 +450,7 @@ Inicia una nueva sesión con el agente de IA y guarda el identificador de sesió
     "appName": "nombreApp"
   }
   ```
-* **Retorna:** `Promise<string>` — El `sessionId` generado por el servidor.
+* **Retorna:** `Promise<string | undefined>` — El `sessionId` generado por el servidor.
 
 ---
 
@@ -369,8 +462,8 @@ Solicita al servidor la creación o registro de un modelo personalizado asociado
   * `id` (`string`): Identificador de la sesión (`sessionId`).
   * `modelName` (`string`): Nombre asignado al nuevo modelo personalizado.
   * `from` (`string`): Modelo base del cual parte la personalización.
-  * `system` (`string`): Instrucciones del sistema (*System Prompt*) para definir el comportamiento del modelo.
-  * `parameters` (`Object`): Configuración adicional o hiperparámetros (ej. temperatura, *top_p*, etc.).
+  * `system` (`string`, opcional): Instrucciones del sistema (*System Prompt*) para definir el comportamiento del modelo.
+  * `parameters` (`Object`, opcional): Configuración adicional o hiperparámetros (ej. `temperature`, `top_p`, etc.).
 * **Cuerpo de la petición (JSON):**
   ```json
   {
@@ -381,7 +474,7 @@ Solicita al servidor la creación o registro de un modelo personalizado asociado
     "parameters": {}
   }
   ```
-* **Retorna:** `Promise<Object>` — Respuesta JSON del servidor confirmando la creación.
+* **Retorna:** `Promise<Object | undefined>` — Respuesta JSON del servidor confirmando la creación.
 
 ---
 
@@ -392,7 +485,7 @@ Actualiza o corrige las instrucciones de sistema y parámetros de un modelo ya i
 * **Parámetros:**
   * `id` (`string`): Identificador de la sesión (`sessionId`).
   * `system` (`string`): Nuevas instrucciones del sistema (*System Prompt*).
-  * `parameters` (`Object`): Nuevos parámetros de configuración.
+  * `parameters` (`Object`, opcional): Nuevos parámetros de configuración.
 * **Cuerpo de la petición (JSON):**
   ```json
   {
@@ -401,11 +494,11 @@ Actualiza o corrige las instrucciones de sistema y parámetros de un modelo ya i
     "parameters": {}
   }
   ```
-* **Retorna:** `Promise<Object>` — Respuesta JSON del servidor.
+* **Retorna:** `Promise<Object | undefined>` — Respuesta JSON del servidor.
 
 ---
 
-### `sendMessage(id, text, typeText = 'chat', promptWrapperText, modelText)`
+### `sendMessage(id, text, typeText = 'chat', promptWrapperText = '', modelText = '')`
 Envía un mensaje o *prompt* al agente y devuelve la respuesta generada.
 
 * **Endpoint:** `POST {URL_PROXY}/send-message`
@@ -413,29 +506,76 @@ Envía un mensaje o *prompt* al agente y devuelve la respuesta generada.
   * `id` (`string`): Identificador de la sesión (`sessionId`).
   * `text` (`string`): Mensaje o consulta del usuario.
   * `typeText` (`string`, opcional): Tipo de interacción. Por defecto es `'chat'`.
-  * `promptWrapperText` (`string`, opcional): Plantilla o envoltorio de contexto adicional para el mensaje.
-  * `modelText` (`string`, opcional): Identificador del modelo específico que debe procesar el mensaje.
+  * `promptWrapperText` (`string`, opcional): Plantilla o envoltorio de contexto adicional para el mensaje. Por defecto es `''`.
+  * `modelText` (`string`, opcional): Identificador del modelo específico que debe procesar el mensaje. Por defecto es `''`.
 * **Cuerpo de la petición (JSON):**
   ```json
   {
     "sessionId": "...",
     "message": "...",
     "type": "chat",
-    "promptWrapper": "...",
-    "model": "..."
+    "promptWrapper": "",
+    "model": ""
   }
   ```
-* **Retorna:** `Promise<string>` — El contenido del campo `answer` devuelto por el servidor.
+* **Retorna:** `Promise<string | undefined>` — El contenido del campo `answer` devuelto por el servidor.
 
 ---
 
-### `#errorHandler(message)` *(Privado)*
-Manejador interno ejecutado automáticamente dentro de los bloques `catch` de todos los métodos asíncronos.
+### `closureNotify(sessionIds, event = 'manual_reset', immediate = true)`
+Notifica al servidor proxy el cierre de una o varias sesiones activas, ya sea de forma inmediata (ej. reinicio manual del chat) o tras el período de gracia de 10 segundos del backend (`immediate = false`).
+
+* **Endpoint:** `POST {URL_PROXY}/closure-notify`
+* **Parámetros:**
+  * `sessionIds` (`string | string[]`): Un único `sessionId` o un arreglo de IDs de sesión a cerrar. Se normaliza automáticamente como arreglo (`activeSessionIds`).
+  * `event` (`string`, opcional): Motivo o etiqueta del evento de cierre. Por defecto es `'manual_reset'`.
+  * `immediate` (`boolean`, opcional): Si es `true`, cierra la sesión al instante; si es `false`, activa el temporizador de gracia en el servidor. Por defecto es `true`.
+* **Cuerpo de la petición (JSON):**
+  ```json
+  {
+    "event": "manual_reset",
+    "activeSessionIds": ["abc-123"],
+    "immediate": true
+  }
+  ```
+* **Retorna:** `Promise<true | undefined>` — Devuelve `true` cuando el servidor responde con `204 No Content`.
+
+---
+
+### `exportHistory(sessionId)`
+Recupera el historial formateado de la conversación de una sesión activa para su descarga o visualización en el cliente.
+
+* **Endpoint:** `POST {URL_PROXY}/export-history`
+* **Parámetros:**
+  * `sessionId` (`string`): Identificador de la sesión activa.
+* **Cuerpo de la petición (JSON):**
+  ```json
+  {
+    "sessionId": "abc-123"
+  }
+  ```
+* **Retorna:** `Promise<Object | undefined>` — Objeto JSON con el historial formateado de la conversación.
+
+---
+
+### `#postRequest(endpoint, payload)` *(Privado)*
+Método auxiliar centralizado que ejecuta todas las peticiones `POST` de los métodos públicos.
+
+* **Funcionamiento:**
+  1. Envía una petición `POST` con cabecera `Content-Type: application/json` hacia `${this.URL_PROXY}/${endpoint}`.
+  2. Si `!response.ok`, intenta extraer `{ error, details }` del JSON de error (o usa `HTTP Error {status} : {statusText}` si el servidor devolvió HTML, como un error `502/504`) y lanza un `Error`.
+  3. Gestiona de forma segura las respuestas `204 No Content` devolviendo `true` sin intentar ejecutar `response.json()`.
+
+---
+
+### `#errorHandler(error)` *(Privado)*
+Manejador interno ejecutado automáticamente dentro de los bloques `catch` de todos los métodos públicos asíncronos.
 
 * **Acciones que realiza:**
-  1. Limpia por completo `sessionStorage` (`sessionStorage.clear()`).
-  2. Elimina cualquier *listener* activo del evento `beforeunload` (`window.handleBeforeUnload` y `window.onbeforeunload = null`) para evitar diálogos de confirmación del navegador al redirigir.
-  3. Redirige forzadamente al usuario a la ruta `/force-error?msg={message}` codificando el mensaje en la URL.
+  1. **Ignora cancelaciones por navegación:** Finaliza sin redirigir si `this.#isUnloading` es `true`, si `error.name === 'AbortError'` o si `error.message` contiene `'Failed to fetch'`.
+  2. **Limpieza selectiva de sesión:** Consulta `window.APP_CONFIG?.SESSION_ROUTES?.[this.appName]` y elimina *únicamente* la clave de esta aplicación en `sessionStorage`, respetando las sesiones de otras apps.
+  3. **Limpieza de bloqueos de navegación:** Ejecuta `window.markInternalNavigation()` (si existe) y elimina los *listeners* activos de `beforeunload` (`window.handleBeforeUnload` y `window.onbeforeunload = null`) para evitar diálogos de confirmación del navegador.
+  4. **Redirección controlada:** Redirige al usuario a `/force-error?msg={encodeURIComponent(message)}`.
 
 ---
 
@@ -465,11 +605,24 @@ async function runChatFlow() {
     sessionId,
     '¿Cómo reinicio mi contraseña?',
     'chat',
-    null,
+    '',
     'asistente-soporte'
   );
-
   console.log('Respuesta del agente:', respuesta);
+
+  // 5. (Opcional) Actualizar instrucciones del sistema en mitad de la sesión
+  await agent.fixModelSystem(
+    sessionId,
+    'Eres un ingeniero senior de soporte. Responde paso a paso.',
+    { temperature: 0.2 }
+  );
+
+  // 6. Exportar historial de conversación
+  const historial = await agent.exportHistory(sessionId);
+  console.log('Historial exportado:', historial);
+
+  // 7. Cerrar manualmente la sesión al finalizar
+  await agent.closureNotify(sessionId, 'user_finished', true);
 }
 
 runChatFlow();
@@ -479,14 +632,19 @@ runChatFlow();
 
 ## 🔌 Contratos Esperados del Servidor Proxy
 
-Para que `IAgent` funcione correctamente, el backend debe responder con las siguientes estructuras JSON:
+Para que `IAgent` funcione correctamente, el backend (`/{appName}/api/iagent`) debe responder con las siguientes estructuras:
 
-| Estado | Endpoint | Estructura JSON esperada |
+| Estado | Endpoint | Respuesta esperada |
 | :--- | :--- | :--- |
-| **Éxito (`200 OK`)** | `/init-agent` | `{ "sessionId": "abc-123" }` |
-| **Éxito (`200 OK`)** | `/send-message` | `{ "answer": "Texto de respuesta de la IA" }` |
-| **Error (`4xx / 5xx`)** | *Todos* | `{ "error": "Título del error", "details": "Descripción detallada" }` |
+| **Éxito (`200 OK`)** | `/init-agent` | `{ "success": true, "sessionId": "abc-123", "status": 200 }` |
+| **Éxito (`200 OK`)** | `/create-custom-model` | `{ "success": true, "message": "Model created successfully", "status": 200 }` |
+| **Éxito (`200 OK`)** | `/fix-model-system` | `{ "success": true, "message": "Model fixed successfully", "status": 200 }` |
+| **Éxito (`200 OK`)** | `/send-message` | `{ "success": true, "answer": "Texto de respuesta de la IA", "status": 200 }` |
+| **Éxito (`204 No Content`)** | `/closure-notify` | *Cuerpo vacío (`204 No Content`)* |
+| **Éxito (`200 OK`)** | `/export-history` | `{ ...datosHistorialFormateado }` |
+| **Error (`4xx / 5xx`)** | *Todos* | `{ "success": false, "error": "Título del error", "details": "Descripción detallada" }` |
 
+---
 
 ## 🔄 Diagrama de Secuencia
 
@@ -542,13 +700,32 @@ sequenceDiagram
         Client-->>App: Retorna data.answer
     end
 
-    %% 4. Manejo de Errores
+    %% 4. Historial y Cierre
+    rect rgb(255, 250, 235)
+        Note over App, AI: 4. Exportación de Historial y Cierre
+        opt Exportar Historial
+            App->>Client: exportHistory(sessionId)
+            Client->>Proxy: POST /export-history { sessionId }
+            Proxy-->>Client: 200 OK (JSON Historial)
+            Client-->>App: Retorna historial
+        end
+        App->>Client: closureNotify(sessionIds, event, immediate)
+        Client->>Proxy: POST /closure-notify { event, activeSessionIds, immediate }
+        Proxy-->>Client: 204 No Content
+        Client-->>App: Retorna true
+    end
+
+    %% 5. Manejo de Errores
     rect rgb(255, 240, 240)
-        Note over App, AI: 4. Flujo de Error (!response.ok o fallo de red)
+        Note over App, AI: 5. Flujo de Error (!response.ok o fallo de red)
         Proxy--xClient: Error 4xx / 5xx { error, details }
-        Client->>Client: #errorHandler(error.message)
-        Client->>Storage: clear()
-        Client->>App: Elimina listener beforeunload
-        Client->>App: Redirige a /force-error?msg=...
+        Client->>Client: #errorHandler(error)
+        alt Sin recarga / Sin AbortError
+            Client->>Storage: removeItem(APP_CONFIG.SESSION_ROUTES[appName])
+            Client->>App: Elimina listener beforeunload
+            Client->>App: Redirige a /force-error?msg=...
+        else Página descargándose (beforeunload / pagehide)
+            Client-->>App: Ignora silenciosamente la petición abortada
+        end
     end
 ```
